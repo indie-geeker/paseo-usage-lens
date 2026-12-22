@@ -38,7 +38,7 @@ paseo plugin add git:indie-geeker/paseo-usage-lens
 Or pin to a specific release tag:
 
 ```bash
-paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.1
+paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.2
 ```
 
 > **Requirements**: Paseo `>=0.22.1` and Node.js `>=22.5` on the daemon host (for built-in `node:sqlite`). No runtime npm dependencies or build step required.
