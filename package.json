@@ -1,0 +1,51 @@
+{
+  "name": "paseo-usage-lens",
+  "version": "0.2.0",
+  "description": "Local AI coding usage analytics, unified 5h-first remaining quota monitor, live TTFT/TPS speed telemetry, prompt-cache diagnostics, and task-level token attribution for Paseo.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/indie-geeker/paseo-usage-lens.git"
+  },
+  "homepage": "https://github.com/indie-geeker/paseo-usage-lens#readme",
+  "bugs": {
+    "url": "https://github.com/indie-geeker/paseo-usage-lens/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "usage",
+    "analytics",
+    "quotas",
+    "ttft",
+    "cache",
+    "tokens"
+  ],
+  "files": [
+    "LICENSE",
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --input-type=module -e \"import { registerHooks } from 'node:module'; import { existsSync } from 'node:fs'; import { fileURLToPath } from 'node:url'; registerHooks({ resolve(specifier, ctx, next) { if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\\.[a-z]+$/i.test(specifier) && ctx.parentURL) { for (const ext of ['.ts', '.tsx', '/index.ts']) { const cand = new URL(specifier + ext, ctx.parentURL); if (existsSync(fileURLToPath(cand))) return { url: cand.href, shortCircuit: true }; } } return next(specifier, ctx); } }); await import('./shared/pricing.test.ts'); await import('./server/aggregator.test.ts');\""
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
