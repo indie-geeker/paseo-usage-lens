@@ -2,6 +2,12 @@
 
 Local AI coding usage analytics, unified remaining token quota monitor, live TTFT/TPS speed telemetry, prompt-cache diagnostics, and task-level token attribution for [Paseo](https://paseo.sh).
 
+## Screenshots
+
+| Overview & Usage Trends | Unified 5h-First Quotas | Speed (TTFT / TPS) |
+| :---: | :---: | :---: |
+| ![Overview](assets/overview-en.png) | ![Quotas](assets/quotas-en.png) | ![Speed](assets/speed-en.png) |
+
 ## Features
 
 - **Unified Remaining Quotas (`Quotas` tab, Explorer panel & Sidebar pinning)**
@@ -32,7 +38,7 @@ paseo plugin add git:indie-geeker/paseo-usage-lens
 Or pin to a specific release tag:
 
 ```bash
-paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.0
+paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.1
 ```
 
 > **Requirements**: Paseo `>=0.22.1` and Node.js `>=22.5` on the daemon host (for built-in `node:sqlite`). No runtime npm dependencies or build step required.

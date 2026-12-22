@@ -1,6 +1,6 @@
 {
   "name": "paseo-usage-lens",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local AI coding usage analytics, unified 5h-first remaining quota monitor, live TTFT/TPS speed telemetry, prompt-cache diagnostics, and task-level token attribution for Paseo.",
   "license": "MIT",
   "repository": {
@@ -26,6 +26,7 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
+    "assets/",
     "index.client.ts",
     "index.client.tsx",
     "index.server.ts",

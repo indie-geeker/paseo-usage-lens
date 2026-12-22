@@ -2,10 +2,20 @@
   "id": "paseo-usage-lens",
   "name": "Usage Lens",
   "description": "Local AI coding usage analytics, unified 5h-first remaining quota monitor with sidebar pinning, live TTFT/TPS telemetry, prompt-cache diagnostics, and task-level token attribution.",
+  "media": [
+    "assets/overview-en.png",
+    "assets/quotas-en.png",
+    "assets/speed-en.png"
+  ],
   "translations": {
     "zh-CN": {
       "name": "Usage Lens",
-      "description": "本地 AI 编程用量分析与剩余额度监控插件：统一按 5 小时优先顺序展示并可钉住各模型剩余额度，支持实时 TTFT/TPS 测速、缓存命中诊断与任务级 Token 归因。"
+      "description": "本地 AI 编程用量分析与剩余额度监控插件：统一按 5 小时优先顺序展示并可钉住各模型剩余额度，支持实时 TTFT/TPS 测速、缓存命中诊断与任务级 Token 归因。",
+      "media": [
+        "assets/overview-zh-CN.png",
+        "assets/quotas-zh-CN.png",
+        "assets/speed-zh-CN.png"
+      ]
     }
   },
   "requirements": {
