@@ -23,7 +23,7 @@ Usage Lens combines Paseo provider quota reports, live turn telemetry, and incre
 
 - Requires Paseo 0.22.1 or newer on a daemon running Node.js 22.5 or newer (for built-in `node:sqlite`).
 - Works immediately with no external accounts, API keys, or build step.
-- Optional settings under **Settings → Plugins → Usage Lens** configure interface language (auto, English, or Simplified Chinese), default date range and metric lens, quota display mode and sidebar pinned layout, custom per-model pricing or aliases, monthly USD budget notifications, archive retention days, enabled CLI scanners, and optional ambient widgets (Composer Pill and Workspace Row Badges).
+- Optional settings under **Settings → Plugins → Usage Lens** configure interface language (auto, English, or Simplified Chinese), default date range and metric lens, quota display mode and sidebar pinned layout, custom per-model pricing or aliases, monthly USD budget notifications, archive retention days, manual historical stats cleanup (by age, date cutoff, or provider, with optional re-import cutoff protection and database compaction), enabled CLI scanners, and optional ambient widgets (Composer Pill and Workspace Row Badges).
 
 ## Data access, permissions, and limitations
 

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { StudioSettingsSchema } from "./contracts";
 import {
+  formatBytes,
   formatDurationShort,
   formatMs,
   parseFlexibleDateMs,
@@ -359,6 +360,11 @@ test("regression: format carry-over, flexible date parser, multi-account quotas,
   assert.equal(formatMs(59_950), "1m 0s");
   assert.equal(formatDurationShort(3_599_000), "1h");
   assert.equal(formatDurationShort(7_199_000), "2h");
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(2.5 * 1024 * 1024), "2.50 MB");
+  assert.equal(formatBytes(Number.NaN), "0 B");
 
   // 2. Flexible local date parsing & strict calendar check
   assert.ok(Number.isFinite(parseFlexibleDateMs("2026-1-5", false)));

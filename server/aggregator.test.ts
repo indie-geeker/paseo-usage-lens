@@ -14,6 +14,7 @@ import {
 import { LiveTelemetryCollector } from "./live-telemetry";
 import { PaseoBridge, type PaseoServerApi, type PaseoTopologySnapshot } from "./paseo-bridge";
 import { readNewLines } from "./scanners/util";
+import { UsageStudioService } from "./service";
 import { StudioStore, type StoredCallRow, type StoredLiveTurn } from "./sqlite";
 
 function emptyTopology(): PaseoTopologySnapshot {
@@ -700,4 +701,201 @@ test("PaseoBridge: CLI-first quota snapshot preserves not_fetched Antigravity, r
   assert.equal(fallbackSnap.providers.length, 1);
   assert.equal(fallbackSnap.providers[0]!.providerId, "claude");
   assert.equal(fallbackSnap.providers[0]!.reportId, null);
+});
+
+test("manual history cleanup: storage stats, provider/date/all clear, re-import cutoff suppression & reset", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-clear-test-"));
+  const dbPath = join(dir, "usage-lens.db");
+  const ratesPath = join(dir, "rates.json");
+  const service = new UsageStudioService(null, null, dbPath, ratesPath);
+  assert.equal(service.store.open(), true);
+
+  const DAY = 86_400_000;
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const makeCall = (key: string, provider: string, ts: number): StoredCallRow => ({
+    callKey: key,
+    ts,
+    provider,
+    model: provider === "claude" ? "claude-sonnet-4-5" : "gpt-5.4",
+    thinkingLevel: null,
+    sessionId: `sess_${key}`,
+    parentSessionId: null,
+    isSubagent: false,
+    cwd: "/work/demo",
+    promptPreview: key,
+    input: 1000,
+    output: 500,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cacheWriteLong: 0,
+    reasoning: 0,
+    reportedCostUsd: 0.1,
+    ttftMs: null,
+    ttfatMs: null,
+    durationMs: null,
+    toolDurationMs: null,
+    toolCount: 0,
+    tps: null,
+    speedFidelity: "none",
+    compacted: false,
+    sourceFile: `/tmp/${provider}.jsonl`,
+  });
+  const makeLive = (key: string, provider: string, startedAt: number): StoredLiveTurn => ({
+    turnKey: key,
+    agentId: `ag_${key}`,
+    workspaceId: "ws_1",
+    parentAgentId: null,
+    turnId: key,
+    sessionId: `sess_${key}`,
+    provider,
+    model: provider === "claude" ? "claude-sonnet-4-5" : "gpt-5.4",
+    thinkingLevel: null,
+    cwd: "/work/demo",
+    promptPreview: key,
+    startedAt,
+    firstTokenAt: startedAt + 300,
+    firstAnswerAt: startedAt + 500,
+    endedAt: startedAt + 1200,
+    ttftMs: 300,
+    ttfatMs: 500,
+    durationMs: 1200,
+    toolDurationMs: 0,
+    toolCount: 0,
+    input: 1000,
+    output: 500,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: 0,
+    reportedCostUsd: 0.1,
+    contextTokens: 1000,
+    tps: 100,
+    compacted: false,
+    outcome: "completed",
+  });
+
+  try {
+    const oldClaude = makeCall("claude:old", "claude", now - 45 * DAY);
+    const midClaude = makeCall("claude:mid", "claude", now - 15 * DAY);
+    const recentClaude = makeCall("claude:new", "claude", now - 2 * DAY);
+    const oldCodex = makeCall("codex:old", "codex", now - 45 * DAY);
+    const recentCodex = makeCall("codex:new", "codex", now - 1 * DAY);
+
+    service.store.upsertCalls([oldClaude, midClaude, recentClaude, oldCodex, recentCodex]);
+    service.store.upsertLiveTurn(makeLive("live:claude:old", "claude", now - 45 * DAY));
+    service.store.upsertLiveTurn(makeLive("live:claude:new", "claude", now - 2 * DAY));
+    service.store.upsertLiveTurn(makeLive("live:codex:old", "codex", now - 45 * DAY));
+    service.store.setCheckpoint({
+      filePath: "/tmp/claude.jsonl",
+      provider: "claude",
+      size: 100,
+      mtimeMs: now,
+      byteOffset: 100,
+      metaJson: "{}",
+      lastScanAt: now,
+    });
+
+    const pulseKinds: string[] = [];
+    const unsub = service.subscribePulse((ev) => pulseKinds.push(ev.kind));
+
+    // 1. Initial storage stats
+    const initial = await service.getStorageStats();
+    assert.equal(initial.totalCalls, 5);
+    assert.equal(initial.totalLiveTurns, 3);
+    assert.ok(initial.dbBytes > 0);
+    assert.equal(initial.oldestTs, now - 45 * DAY);
+    assert.equal(initial.newestTs, now - 1 * DAY);
+    assert.equal(initial.globalCutoffMs, null);
+    assert.deepEqual(initial.providerCutoffsMs, {});
+
+    // 2. Provider-scoped older_than_30d cleanup with preventReimport=true
+    const r1 = await service.clearHistory(
+      { scope: "older_than_30d", provider: "claude", preventReimport: true, vacuum: true },
+      now,
+    );
+    assert.equal(r1.ok, true);
+    assert.equal(r1.deletedCalls, 1);
+    assert.equal(r1.deletedLiveTurns, 1);
+    assert.equal(r1.cutoffAppliedMs, now - 30 * DAY);
+    assert.equal(r1.storage.totalCalls, 4);
+    assert.equal(r1.storage.totalLiveTurns, 2);
+    assert.equal(r1.storage.providerCutoffsMs.claude, now - 30 * DAY);
+    assert.ok(pulseKinds.includes("telemetry_updated"));
+
+    // Re-upserting the cleared old claude call must be suppressed, while newer claude & old codex succeed
+    const suppressedCount = service.store.upsertCalls([
+      oldClaude,
+      makeCall("claude:fresh", "claude", now - 10 * DAY),
+      makeCall("codex:older2", "codex", now - 60 * DAY),
+    ]);
+    assert.equal(suppressedCount, 2);
+    assert.equal(
+      service.store.queryAllCallsSince(0).some((r) => r.callKey === "claude:old"),
+      false,
+    );
+
+    // 3. before_date validation rejects missing beforeMs
+    await assert.rejects(
+      () =>
+        service.clearHistory(
+          { scope: "before_date", preventReimport: true, vacuum: false },
+          now,
+        ),
+      /valid cutoff date/i,
+    );
+
+    // 4. Global before_date cleanup clears across providers and prunes lower per-provider cutoff
+    const beforeMs = now - 12 * DAY;
+    const r2 = await service.clearHistory(
+      { scope: "before_date", beforeMs, preventReimport: true, vacuum: true },
+      now,
+    );
+    // Remaining before this: claude:mid (-15d), claude:fresh (-10d), claude:new (-2d),
+    // codex:older2 (-60d), codex:old (-45d), codex:new (-1d)
+    assert.equal(r2.deletedCalls, 3);
+    assert.equal(r2.deletedLiveTurns, 1);
+    assert.equal(r2.storage.globalCutoffMs, beforeMs);
+    assert.deepEqual(r2.storage.providerCutoffsMs, {});
+    assert.equal(r2.storage.totalCalls, 3);
+    assert.equal(r2.storage.totalLiveTurns, 1);
+
+    // 5. Clear ALL with preventReimport=true removes everything and sets global cutoff = now
+    const r3 = await service.clearHistory(
+      { scope: "all", preventReimport: true, vacuum: true },
+      now,
+    );
+    assert.equal(r3.deletedCalls, 3);
+    assert.equal(r3.deletedLiveTurns, 1);
+    assert.equal(r3.cutoffAppliedMs, now);
+    assert.equal(r3.storage.totalCalls, 0);
+    assert.equal(r3.storage.totalLiveTurns, 0);
+    assert.equal(r3.storage.oldestTs, null);
+    assert.equal(r3.storage.newestTs, null);
+    assert.equal(r3.storage.globalCutoffMs, now);
+
+    // Any old record re-import is blocked until cutoff is reset
+    assert.equal(service.store.upsertCalls([recentClaude, recentCodex]), 0);
+
+    // 6. Resetting cutoff (without rescan) clears watermarks + scan_files and allows re-import again
+    const resetRes = await service.resetHistoryCutoff(undefined, false);
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.storage.globalCutoffMs, null);
+    assert.deepEqual(resetRes.storage.providerCutoffsMs, {});
+    assert.equal(service.store.getCheckpoint("/tmp/claude.jsonl"), null);
+    assert.equal(service.store.upsertCalls([oldClaude, recentCodex]), 2);
+
+    // 7. Clear ALL with preventReimport=false deletes rows without setting any cutoff
+    const r4 = await service.clearHistory(
+      { scope: "all", preventReimport: false, vacuum: true },
+      now,
+    );
+    assert.equal(r4.deletedCalls, 2);
+    assert.equal(r4.cutoffAppliedMs, null);
+    assert.equal(r4.storage.globalCutoffMs, null);
+    assert.equal(service.store.upsertCalls([oldClaude]), 1);
+
+    unsub();
+  } finally {
+    service.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

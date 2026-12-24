@@ -1,15 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  clearHistoryRpc,
   exportReportRpc,
   getAgentTelemetryRpc,
   getDashboardReportRpc,
   getQuotaSnapshotRpc,
   getSidebarSummaryRpc,
+  getStorageStatsRpc,
   getWorkspaceBadgesRpc,
   getWorkspaceTelemetryRpc,
   lensSettings,
   livePulseSubscription,
   refreshProviderQuotaRpc,
+  resetHistoryCutoffRpc,
   triggerRefreshRpc,
 } from "./shared/contracts";
 import { UsageStudioService } from "./server/service";
@@ -40,6 +43,11 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(exportReportRpc, (input, ctx) =>
     service.exportReport(input.format, input.query, ctx.paseo),
+  );
+  server.handle(getStorageStatsRpc, () => service.getStorageStats());
+  server.handle(clearHistoryRpc, (input) => service.clearHistory(input));
+  server.handle(resetHistoryCutoffRpc, (input) =>
+    service.resetHistoryCutoff(input.provider, input.rescan),
   );
 
   // Real-time event stream for live TTFT & turn updates

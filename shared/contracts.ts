@@ -721,6 +721,55 @@ export const ExportReportOutputSchema = z.object({
   content: z.string(),
 });
 
+export const ClearHistoryScopeSchema = z.enum([
+  "all",
+  "older_than_7d",
+  "older_than_30d",
+  "older_than_90d",
+  "older_than_180d",
+  "older_than_365d",
+  "before_date",
+]);
+export type ClearHistoryScope = z.infer<typeof ClearHistoryScopeSchema>;
+
+export const StorageProviderStatSchema = z.object({
+  provider: z.string(),
+  label: z.string(),
+  calls: z.number(),
+  liveTurns: z.number(),
+});
+export type StorageProviderStat = z.infer<typeof StorageProviderStatSchema>;
+
+export const StorageStatsSchema = z.object({
+  totalCalls: z.number(),
+  totalLiveTurns: z.number(),
+  dbBytes: z.number(),
+  oldestTs: z.number().nullable(),
+  newestTs: z.number().nullable(),
+  byProvider: z.array(StorageProviderStatSchema),
+  globalCutoffMs: z.number().nullable(),
+  providerCutoffsMs: z.record(z.string(), z.number()),
+});
+export type StorageStats = z.infer<typeof StorageStatsSchema>;
+
+export const ClearHistoryInputSchema = z.object({
+  scope: ClearHistoryScopeSchema,
+  beforeMs: z.number().optional(),
+  provider: z.string().optional(),
+  preventReimport: z.boolean().default(true),
+  vacuum: z.boolean().default(true),
+});
+export type ClearHistoryInput = z.infer<typeof ClearHistoryInputSchema>;
+
+export const ClearHistoryResultSchema = z.object({
+  ok: z.boolean(),
+  deletedCalls: z.number(),
+  deletedLiveTurns: z.number(),
+  cutoffAppliedMs: z.number().nullable(),
+  storage: StorageStatsSchema,
+});
+export type ClearHistoryResult = z.infer<typeof ClearHistoryResultSchema>;
+
 // RPC Contracts (strict lowercase kebab-case)
 export const getDashboardReportRpc = defineRpc({
   name: "lens.report",
@@ -781,6 +830,30 @@ export const exportReportRpc = defineRpc({
     query: DashboardQuerySchema,
   }),
   output: ExportReportOutputSchema,
+});
+
+export const getStorageStatsRpc = defineRpc({
+  name: "lens.storage-stats",
+  input: z.object({}),
+  output: StorageStatsSchema,
+});
+
+export const clearHistoryRpc = defineRpc({
+  name: "lens.clear-history",
+  input: ClearHistoryInputSchema,
+  output: ClearHistoryResultSchema,
+});
+
+export const resetHistoryCutoffRpc = defineRpc({
+  name: "lens.reset-history-cutoff",
+  input: z.object({
+    provider: z.string().optional(),
+    rescan: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    storage: StorageStatsSchema,
+  }),
 });
 
 // Real-time event stream for live dashboard / pill / sidebar updates

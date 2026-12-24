@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -109,8 +109,41 @@ export function defaultPluginDataDir(env: NodeJS.ProcessEnv = process.env): stri
   return join(paseoHome, "plugin-data", "paseo-usage-lens");
 }
 
+export interface HistoryImportCutoffs {
+  globalMs: number | null;
+  byProvider: Record<string, number>;
+}
+
+export interface ClearHistoryStoreOptions {
+  beforeMs: number | null;
+  provider?: string | null;
+  preventReimport?: boolean;
+  vacuum?: boolean;
+  now?: number;
+}
+
+export interface ClearHistoryStoreResult {
+  deletedCalls: number;
+  deletedLiveTurns: number;
+  cutoffAppliedMs: number | null;
+}
+
+export interface RawStorageStats {
+  totalCalls: number;
+  totalLiveTurns: number;
+  dbBytes: number;
+  oldestTs: number | null;
+  newestTs: number | null;
+  byProvider: Array<{ provider: string; calls: number; liveTurns: number }>;
+  globalCutoffMs: number | null;
+  providerCutoffsMs: Record<string, number>;
+}
+
+const HISTORY_CUTOFFS_KV_KEY = "history_import_cutoffs";
+
 export class StudioStore {
   private db: SqliteDatabase | null = null;
+  private cutoffCache: HistoryImportCutoffs | null = null;
   readonly dbPath: string;
 
   constructor(dbPath = join(defaultPluginDataDir(), "usage-lens.db")) {
@@ -224,6 +257,7 @@ export class StudioStore {
       }
       this.db = null;
     }
+    this.cutoffCache = null;
   }
 
   getCheckpoint(filePath: string): FileCheckpoint | null {
@@ -287,6 +321,17 @@ export class StudioStore {
 
   upsertCalls(rows: readonly StoredCallRow[]): number {
     if (!this.db || rows.length === 0) return 0;
+    const cutoffs = this.getHistoryCutoffs();
+    const hasCutoffs =
+      cutoffs.globalMs != null || Object.keys(cutoffs.byProvider).length > 0;
+    const effectiveRows = hasCutoffs
+      ? rows.filter((r) => {
+          const cutoff = Math.max(cutoffs.globalMs ?? 0, cutoffs.byProvider[r.provider] ?? 0);
+          return cutoff <= 0 || r.ts >= cutoff;
+        })
+      : rows;
+    if (effectiveRows.length === 0) return 0;
+
     const stmt = this.db.prepare(`
       INSERT INTO usage_calls (
         call_key, ts, provider, model, thinking_level,
@@ -344,7 +389,7 @@ export class StudioStore {
     this.db.exec("BEGIN");
     let count = 0;
     try {
-      for (const r of rows) {
+      for (const r of effectiveRows) {
         stmt.run(
           r.callKey,
           Math.round(r.ts),
@@ -523,6 +568,252 @@ export class StudioStore {
     const r1 = this.db.prepare("DELETE FROM usage_calls WHERE ts < ?").run(cutoff);
     this.db.prepare("DELETE FROM live_turns WHERE started_at < ?").run(cutoff);
     return Number(r1.changes);
+  }
+
+  getHistoryCutoffs(): HistoryImportCutoffs {
+    if (this.cutoffCache) {
+      return {
+        globalMs: this.cutoffCache.globalMs,
+        byProvider: { ...this.cutoffCache.byProvider },
+      };
+    }
+    const empty: HistoryImportCutoffs = { globalMs: null, byProvider: {} };
+    if (!this.db) return empty;
+    const raw = this.getKv(HISTORY_CUTOFFS_KV_KEY);
+    if (!raw) {
+      this.cutoffCache = empty;
+      return { globalMs: null, byProvider: {} };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const globalMs =
+        typeof parsed.globalMs === "number" && Number.isFinite(parsed.globalMs) && parsed.globalMs > 0
+          ? Math.floor(parsed.globalMs)
+          : null;
+      const byProvider: Record<string, number> = {};
+      if (parsed.byProvider && typeof parsed.byProvider === "object") {
+        for (const [k, v] of Object.entries(parsed.byProvider as Record<string, unknown>)) {
+          if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+            const floored = Math.floor(v);
+            if (globalMs == null || floored > globalMs) {
+              byProvider[k] = floored;
+            }
+          }
+        }
+      }
+      this.cutoffCache = { globalMs, byProvider };
+    } catch {
+      this.cutoffCache = empty;
+    }
+    return {
+      globalMs: this.cutoffCache.globalMs,
+      byProvider: { ...this.cutoffCache.byProvider },
+    };
+  }
+
+  private writeHistoryCutoffs(next: HistoryImportCutoffs): void {
+    const cleanByProvider: Record<string, number> = {};
+    for (const [k, v] of Object.entries(next.byProvider)) {
+      if (Number.isFinite(v) && v > 0 && (next.globalMs == null || v > next.globalMs)) {
+        cleanByProvider[k] = Math.floor(v);
+      }
+    }
+    const normalized: HistoryImportCutoffs = {
+      globalMs:
+        next.globalMs != null && Number.isFinite(next.globalMs) && next.globalMs > 0
+          ? Math.floor(next.globalMs)
+          : null,
+      byProvider: cleanByProvider,
+    };
+    this.setKv(HISTORY_CUTOFFS_KV_KEY, JSON.stringify(normalized));
+    this.cutoffCache = normalized;
+  }
+
+  resetHistoryCutoff(provider?: string | null): void {
+    if (!this.db) return;
+    const target = provider && provider !== "all" ? provider : null;
+    const cur = this.getHistoryCutoffs();
+    if (target) {
+      delete cur.byProvider[target];
+      this.writeHistoryCutoffs(cur);
+      this.db.prepare("DELETE FROM scan_files WHERE provider = ?").run(target);
+    } else {
+      this.writeHistoryCutoffs({ globalMs: null, byProvider: {} });
+      this.db.exec("DELETE FROM scan_files;");
+    }
+  }
+
+  clearHistory(opts: ClearHistoryStoreOptions): ClearHistoryStoreResult {
+    if (!this.db) {
+      return { deletedCalls: 0, deletedLiveTurns: 0, cutoffAppliedMs: null };
+    }
+    const now = opts.now ?? Date.now();
+    const providerFilter = opts.provider && opts.provider !== "all" ? opts.provider : null;
+    const preventReimport = opts.preventReimport !== false;
+    const beforeMs =
+      opts.beforeMs != null && Number.isFinite(opts.beforeMs) && opts.beforeMs > 0
+        ? Math.floor(opts.beforeMs)
+        : null;
+
+    let deletedCalls = 0;
+    let deletedLiveTurns = 0;
+    let cutoffAppliedMs: number | null = null;
+
+    this.db.exec("BEGIN");
+    try {
+      if (beforeMs === null) {
+        if (providerFilter) {
+          deletedCalls = Number(
+            this.db.prepare("DELETE FROM usage_calls WHERE provider = ?").run(providerFilter).changes,
+          );
+          deletedLiveTurns = Number(
+            this.db.prepare("DELETE FROM live_turns WHERE provider = ?").run(providerFilter).changes,
+          );
+          if (!preventReimport) {
+            this.db.prepare("DELETE FROM scan_files WHERE provider = ?").run(providerFilter);
+          }
+        } else {
+          deletedCalls = Number(this.db.prepare("DELETE FROM usage_calls").run().changes);
+          deletedLiveTurns = Number(this.db.prepare("DELETE FROM live_turns").run().changes);
+          if (!preventReimport) {
+            this.db.exec("DELETE FROM scan_files;");
+          }
+        }
+        if (preventReimport) {
+          cutoffAppliedMs = Math.floor(now);
+        }
+      } else {
+        if (providerFilter) {
+          deletedCalls = Number(
+            this.db
+              .prepare("DELETE FROM usage_calls WHERE provider = ? AND ts < ?")
+              .run(providerFilter, beforeMs).changes,
+          );
+          deletedLiveTurns = Number(
+            this.db
+              .prepare("DELETE FROM live_turns WHERE provider = ? AND started_at < ?")
+              .run(providerFilter, beforeMs).changes,
+          );
+        } else {
+          deletedCalls = Number(
+            this.db.prepare("DELETE FROM usage_calls WHERE ts < ?").run(beforeMs).changes,
+          );
+          deletedLiveTurns = Number(
+            this.db.prepare("DELETE FROM live_turns WHERE started_at < ?").run(beforeMs).changes,
+          );
+        }
+        if (preventReimport) {
+          cutoffAppliedMs = Math.min(beforeMs, Math.floor(now));
+        }
+      }
+
+      if (cutoffAppliedMs != null) {
+        const cur = this.getHistoryCutoffs();
+        if (providerFilter) {
+          cur.byProvider[providerFilter] = Math.max(
+            cur.byProvider[providerFilter] ?? 0,
+            cutoffAppliedMs,
+          );
+        } else {
+          cur.globalMs = Math.max(cur.globalMs ?? 0, cutoffAppliedMs);
+        }
+        this.writeHistoryCutoffs(cur);
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    if (opts.vacuum !== false && (deletedCalls > 0 || deletedLiveTurns > 0)) {
+      try {
+        this.db.exec("VACUUM;");
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        /* ignore vacuum error if db is busy */
+      }
+    }
+
+    return { deletedCalls, deletedLiveTurns, cutoffAppliedMs };
+  }
+
+  getStorageStats(): RawStorageStats {
+    const cutoffs = this.getHistoryCutoffs();
+    const empty: RawStorageStats = {
+      totalCalls: 0,
+      totalLiveTurns: 0,
+      dbBytes: this.computeDbBytes(),
+      oldestTs: null,
+      newestTs: null,
+      byProvider: [],
+      globalCutoffMs: cutoffs.globalMs,
+      providerCutoffsMs: cutoffs.byProvider,
+    };
+    if (!this.db) return empty;
+
+    const callAgg = this.db
+      .prepare("SELECT COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM usage_calls")
+      .get() as { cnt: number; min_ts: number | null; max_ts: number | null } | undefined;
+    const liveAgg = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt, MIN(started_at) AS min_ts, MAX(started_at) AS max_ts FROM live_turns",
+      )
+      .get() as { cnt: number; min_ts: number | null; max_ts: number | null } | undefined;
+
+    const minCandidates = [callAgg?.min_ts, liveAgg?.min_ts].filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v),
+    );
+    const maxCandidates = [callAgg?.max_ts, liveAgg?.max_ts].filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v),
+    );
+
+    const byProv = new Map<string, { calls: number; liveTurns: number }>();
+    const callByProv = this.db
+      .prepare("SELECT provider, COUNT(*) AS cnt FROM usage_calls GROUP BY provider")
+      .all() as Array<{ provider: string; cnt: number }>;
+    for (const r of callByProv) {
+      byProv.set(r.provider, { calls: Number(r.cnt) || 0, liveTurns: 0 });
+    }
+    const liveByProv = this.db
+      .prepare("SELECT provider, COUNT(*) AS cnt FROM live_turns GROUP BY provider")
+      .all() as Array<{ provider: string; cnt: number }>;
+    for (const r of liveByProv) {
+      const cur = byProv.get(r.provider) ?? { calls: 0, liveTurns: 0 };
+      cur.liveTurns = Number(r.cnt) || 0;
+      byProv.set(r.provider, cur);
+    }
+
+    const byProvider = [...byProv.entries()]
+      .map(([provider, counts]) => ({
+        provider,
+        calls: counts.calls,
+        liveTurns: counts.liveTurns,
+      }))
+      .sort((a, b) => b.calls + b.liveTurns - (a.calls + a.liveTurns));
+
+    return {
+      totalCalls: Number(callAgg?.cnt) || 0,
+      totalLiveTurns: Number(liveAgg?.cnt) || 0,
+      dbBytes: this.computeDbBytes(),
+      oldestTs: minCandidates.length > 0 ? Math.min(...minCandidates) : null,
+      newestTs: maxCandidates.length > 0 ? Math.max(...maxCandidates) : null,
+      byProvider,
+      globalCutoffMs: cutoffs.globalMs,
+      providerCutoffsMs: cutoffs.byProvider,
+    };
+  }
+
+  private computeDbBytes(): number {
+    let total = 0;
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try {
+        total += statSync(`${this.dbPath}${suffix}`).size;
+      } catch {
+        /* file may not exist */
+      }
+    }
+    return total;
   }
 
   getKv(key: string): string | null {

@@ -4,6 +4,8 @@ import {
   PROVIDER_LABELS,
   StudioSettingsSchema,
   type AgentTelemetry,
+  type ClearHistoryInput,
+  type ClearHistoryResult,
   type DashboardQuery,
   type DashboardReport,
   type DatePreset,
@@ -11,6 +13,7 @@ import {
   type QuotaSnapshot,
   type ScanSourceStatus,
   type SidebarSummary,
+  type StorageStats,
   type StudioSettings,
   type WorkspaceBadgeMap,
   type WorkspaceTelemetry,
@@ -480,6 +483,112 @@ export class UsageStudioService {
   ) {
     const report = await this.getDashboardReport({ ...query, includeQuotas: false }, paseo);
     return formatExportReport(format, report);
+  }
+
+  async getStorageStats(): Promise<StorageStats> {
+    await this.ensureReady();
+    const raw = this.store.getStorageStats();
+    return {
+      ...raw,
+      byProvider: raw.byProvider.map((p) => ({
+        ...p,
+        label: PROVIDER_LABELS[p.provider] ?? p.provider,
+      })),
+    };
+  }
+
+  async clearHistory(input: ClearHistoryInput, now = Date.now()): Promise<ClearHistoryResult> {
+    await this.ensureReady();
+    // Wait for any in-flight scan to avoid concurrent writes/vacuum contention
+    if (this.scanPromise) {
+      try {
+        await this.scanPromise;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const DAY_MS = 86_400_000;
+    let beforeMs: number | null;
+    switch (input.scope) {
+      case "all":
+        beforeMs = null;
+        break;
+      case "older_than_7d":
+        beforeMs = now - 7 * DAY_MS;
+        break;
+      case "older_than_30d":
+        beforeMs = now - 30 * DAY_MS;
+        break;
+      case "older_than_90d":
+        beforeMs = now - 90 * DAY_MS;
+        break;
+      case "older_than_180d":
+        beforeMs = now - 180 * DAY_MS;
+        break;
+      case "older_than_365d":
+        beforeMs = now - 365 * DAY_MS;
+        break;
+      case "before_date":
+        if (
+          typeof input.beforeMs !== "number" ||
+          !Number.isFinite(input.beforeMs) ||
+          input.beforeMs <= 0
+        ) {
+          throw new Error("A valid cutoff date is required when clearing before a specific date.");
+        }
+        beforeMs = input.beforeMs;
+        break;
+    }
+
+    const providerFilter =
+      input.provider && input.provider !== "all" ? input.provider : null;
+    const res = this.store.clearHistory({
+      beforeMs,
+      provider: providerFilter,
+      preventReimport: input.preventReimport,
+      vacuum: input.vacuum,
+      now,
+    });
+
+    this.lastBudgetNotifiedDay = "";
+    if (providerFilter) {
+      this.lastScanErrors.delete(providerFilter);
+    } else {
+      this.lastScanErrors.clear();
+    }
+    this.invalidateLiveData();
+    this.live.emit({ kind: "telemetry_updated", ts: Date.now() });
+
+    return {
+      ok: true,
+      deletedCalls: res.deletedCalls,
+      deletedLiveTurns: res.deletedLiveTurns,
+      cutoffAppliedMs: res.cutoffAppliedMs,
+      storage: await this.getStorageStats(),
+    };
+  }
+
+  async resetHistoryCutoff(
+    provider?: string,
+    rescan = true,
+  ): Promise<{ ok: boolean; storage: StorageStats }> {
+    await this.ensureReady();
+    if (this.scanPromise) {
+      try {
+        await this.scanPromise;
+      } catch {
+        /* ignore */
+      }
+    }
+    this.store.resetHistoryCutoff(provider);
+    this.invalidateLiveData();
+    if (rescan) {
+      await this.refresh(true, false);
+    } else {
+      this.live.emit({ kind: "telemetry_updated", ts: Date.now() });
+    }
+    return { ok: true, storage: await this.getStorageStats() };
   }
 
   subscribePulse(listener: (event: LivePulseEvent) => void): () => void {

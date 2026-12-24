@@ -1,5 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
+  Icon,
+  Modal,
   ScrollView,
   SettingsAction,
   SettingsCard,
@@ -10,18 +12,33 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   PROVIDER_IDS,
   PROVIDER_LABELS,
+  type ClearHistoryScope,
   type CustomModelPrice,
   type StudioSettings,
 } from "../shared/contracts";
-import { t } from "../shared/format";
+import {
+  formatBytes,
+  formatDateIso,
+  formatDateTimeShort,
+  parseFlexibleDateMs,
+  t,
+} from "../shared/format";
+import { withAlpha } from "../shared/palette";
 import { normalizeModelKey } from "../shared/pricing";
 import { fontSizes, TABULAR } from "./charts";
-import { useLocale, usePatchStudioSettings, useRefreshMutation } from "./hooks";
+import {
+  useClearHistoryMutation,
+  useLocale,
+  usePatchStudioSettings,
+  useRefreshMutation,
+  useResetHistoryCutoffMutation,
+  useStorageStats,
+} from "./hooks";
 
 export function StudioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const locale = useLocale();
@@ -29,6 +46,158 @@ export function StudioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const toast = useToast();
   const { state, values, patch: patchSettings } = usePatchStudioSettings();
   const refreshMut = useRefreshMutation();
+  const storageQuery = useStorageStats();
+  const clearHistoryMut = useClearHistoryMutation();
+  const resetCutoffMut = useResetHistoryCutoffMutation();
+
+  const [clearScope, setClearScope] = useState<ClearHistoryScope>("older_than_30d");
+  const [clearProvider, setClearProvider] = useState<string>("all");
+  const [clearBeforeDate, setClearBeforeDate] = useState("");
+  const [preventReimport, setPreventReimport] = useState(true);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+
+  const storage = storageQuery.data;
+
+  const providerCleanupOptions = useMemo(() => {
+    const countMap = new Map<string, number>();
+    for (const p of storage?.byProvider ?? []) {
+      countMap.set(p.provider, p.calls + p.liveTurns);
+    }
+    const orderedIds: string[] = [...PROVIDER_IDS];
+    for (const p of storage?.byProvider ?? []) {
+      if (!orderedIds.includes(p.provider)) orderedIds.push(p.provider);
+    }
+    return [
+      {
+        label: t(locale, "全部数据源", "All sources"),
+        value: "all",
+      },
+      ...orderedIds.map((pid) => {
+        const base = PROVIDER_LABELS[pid] ?? pid;
+        const cnt = countMap.get(pid) ?? 0;
+        return {
+          label: cnt > 0 ? `${base} (${cnt.toLocaleString()})` : base,
+          value: pid,
+        };
+      }),
+    ];
+  }, [storage?.byProvider, locale]);
+
+  const activeCutoffsSummary = useMemo(() => {
+    if (!storage) return null;
+    const parts: string[] = [];
+    if (storage.globalCutoffMs != null) {
+      parts.push(
+        t(
+          locale,
+          `全局 ${formatDateTimeShort(storage.globalCutoffMs)}`,
+          `Global ${formatDateTimeShort(storage.globalCutoffMs)}`,
+        ),
+      );
+    }
+    for (const [pid, ts] of Object.entries(storage.providerCutoffsMs)) {
+      parts.push(`${PROVIDER_LABELS[pid] ?? pid} ${formatDateTimeShort(ts)}`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }, [storage, locale]);
+
+  const clearScopeLabel = useMemo(() => {
+    switch (clearScope) {
+      case "all":
+        return t(locale, "全部历史统计数据", "All historical stats");
+      case "older_than_7d":
+        return t(locale, "7 天前的数据", "Older than 7 days");
+      case "older_than_30d":
+        return t(locale, "30 天前的数据", "Older than 30 days");
+      case "older_than_90d":
+        return t(locale, "90 天前的数据", "Older than 90 days");
+      case "older_than_180d":
+        return t(locale, "180 天前的数据", "Older than 180 days");
+      case "older_than_365d":
+        return t(locale, "365 天前的数据", "Older than 365 days");
+      case "before_date":
+        return t(
+          locale,
+          `${clearBeforeDate.trim() || "指定日期"} 之前的数据`,
+          `Before ${clearBeforeDate.trim() || "selected date"}`,
+        );
+    }
+  }, [clearScope, clearBeforeDate, locale]);
+
+  const openClearConfirm = () => {
+    if (clearScope === "before_date") {
+      const parsed = parseFlexibleDateMs(clearBeforeDate, false);
+      if (!Number.isFinite(parsed)) {
+        toast.error(
+          t(
+            locale,
+            "请输入有效的截止日期，例如 2026-12-01",
+            "Enter a valid cutoff date (e.g. 2026-12-01)",
+          ),
+        );
+        return;
+      }
+    }
+    setConfirmClearOpen(true);
+  };
+
+  const executeClearHistory = () => {
+    let beforeMs: number | undefined;
+    if (clearScope === "before_date") {
+      const parsed = parseFlexibleDateMs(clearBeforeDate, false);
+      if (!Number.isFinite(parsed)) {
+        toast.error(
+          t(
+            locale,
+            "请输入有效的截止日期，例如 2026-12-01",
+            "Enter a valid cutoff date (e.g. 2026-12-01)",
+          ),
+        );
+        setConfirmClearOpen(false);
+        return;
+      }
+      beforeMs = parsed;
+    }
+
+    void clearHistoryMut
+      .mutateAsync({
+        scope: clearScope,
+        beforeMs,
+        provider: clearProvider === "all" ? undefined : clearProvider,
+        preventReimport,
+        vacuum: true,
+      })
+      .then((res) => {
+        setConfirmClearOpen(false);
+        const totalDeleted = res.deletedCalls + res.deletedLiveTurns;
+        if (totalDeleted === 0) {
+          toast.show(
+            t(
+              locale,
+              res.cutoffAppliedMs != null
+                ? "没有匹配的历史记录可删除（已更新防重导基线）"
+                : "没有匹配的历史记录可删除",
+              res.cutoffAppliedMs != null
+                ? "No matching records to delete (re-import cutoff updated)"
+                : "No matching records to delete",
+            ),
+            { variant: "info" },
+          );
+        } else {
+          toast.show(
+            t(
+              locale,
+              `已清理 ${res.deletedCalls.toLocaleString()} 条调用记录与 ${res.deletedLiveTurns.toLocaleString()} 条实时遥测`,
+              `Cleared ${res.deletedCalls.toLocaleString()} call records and ${res.deletedLiveTurns.toLocaleString()} live turns`,
+            ),
+            { variant: "success" },
+          );
+        }
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : String(err));
+      });
+  };
 
   const [budgetDraft, setBudgetDraft] = useState(String(values.monthlyBudgetUsd || ""));
   const [alertPctDraft, setAlertPctDraft] = useState(String(values.budgetAlertPct));
@@ -587,6 +756,293 @@ export function StudioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           ))}
         </SettingsCard>
       </SettingsSection>
+
+      {/* History Storage & Manual Cleanup */}
+      <SettingsSection title={t(locale, "历史数据存储与手动清理", "History Storage & Manual Cleanup")}>
+        <SettingsCard>
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              gap: 6,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+            }}
+          >
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "600" }}>
+                {t(locale, "本地统计归档概览", "Local Archive Overview")}
+              </Text>
+              <Text style={[{ color: theme.colors.foregroundMuted, fontSize: fs.xs }, TABULAR]}>
+                {storage
+                  ? `${storage.totalCalls.toLocaleString()} ${t(locale, "条调用", "calls")} · ${storage.totalLiveTurns.toLocaleString()} ${t(locale, "条实时遥测", "live turns")} · ${formatBytes(storage.dbBytes)}`
+                  : t(locale, "读取中…", "Loading…")}
+              </Text>
+            </View>
+            {storage?.oldestTs != null && storage?.newestTs != null ? (
+              <Text style={[{ color: theme.colors.foregroundMuted, fontSize: fs.xs }, TABULAR]}>
+                {t(locale, "记录时间范围：", "Date span: ")}
+                {formatDateIso(storage.oldestTs)} → {formatDateIso(storage.newestTs)}
+              </Text>
+            ) : storage ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.xs }}>
+                {t(locale, "当前本地统计数据库为空。", "Local statistics database is currently empty.")}
+              </Text>
+            ) : null}
+            {activeCutoffsSummary ? (
+              <View
+                style={{
+                  marginTop: 4,
+                  padding: 8,
+                  borderRadius: 7,
+                  backgroundColor: withAlpha(theme.colors.statusWarning, 0.1),
+                  borderWidth: 1,
+                  borderColor: withAlpha(theme.colors.statusWarning, 0.35),
+                  flexDirection: layout.compact ? "column" : "row",
+                  alignItems: layout.compact ? "flex-start" : "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <Text style={[{ flex: 1, color: theme.colors.foreground, fontSize: fs.xs }, TABULAR]}>
+                  {t(
+                    locale,
+                    `已启用旧日志防重导基线：${activeCutoffsSummary}`,
+                    `Re-import cutoff active: ${activeCutoffsSummary}`,
+                  )}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={resetCutoffMut.isPending}
+                  onPress={() => {
+                    void resetCutoffMut
+                      .mutateAsync({ rescan: true })
+                      .then(() =>
+                        toast.show(
+                          t(
+                            locale,
+                            "已解除忽略基线并重新扫描本地历史日志",
+                            "Reset re-import cutoff and rescanned local logs",
+                          ),
+                          { variant: "success" },
+                        ),
+                      )
+                      .catch((err) =>
+                        toast.error(err instanceof Error ? err.message : String(err)),
+                      );
+                  }}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    opacity: resetCutoffMut.isPending ? 0.55 : pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: fs.xs, fontWeight: "600" }}>
+                    {resetCutoffMut.isPending
+                      ? t(locale, "重扫中…", "Rescanning…")
+                      : t(locale, "解除忽略并重扫", "Allow Re-import & Rescan")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+
+          <SettingsSelect
+            label={t(locale, "清理时间范围", "Cleanup Range")}
+            value={clearScope}
+            options={[
+              { label: t(locale, "7 天前的数据", "Older than 7 days"), value: "older_than_7d" },
+              { label: t(locale, "30 天前的数据", "Older than 30 days"), value: "older_than_30d" },
+              { label: t(locale, "90 天前的数据", "Older than 90 days"), value: "older_than_90d" },
+              { label: t(locale, "180 天前的数据", "Older than 180 days"), value: "older_than_180d" },
+              { label: t(locale, "365 天前的数据", "Older than 365 days"), value: "older_than_365d" },
+              { label: t(locale, "指定日期之前", "Before specific date"), value: "before_date" },
+              { label: t(locale, "全部历史统计数据", "All historical stats"), value: "all" },
+            ]}
+            onValueChange={(v) => setClearScope(v as ClearHistoryScope)}
+          />
+
+          {clearScope === "before_date" ? (
+            <SettingsRow
+              label={t(locale, "截止日期 (清理该日期之前的记录，不含当天)", "Cutoff Date (clear strictly before date)")}
+            >
+              <TextInput
+                value={clearBeforeDate}
+                onChangeText={setClearBeforeDate}
+                placeholder="2026-12-01"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  {
+                    width: 132,
+                    backgroundColor: theme.colors.surface0,
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    borderWidth: 1,
+                    borderRadius: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    fontSize: fs.sm,
+                  },
+                  TABULAR,
+                ]}
+              />
+            </SettingsRow>
+          ) : null}
+
+          <SettingsSelect
+            label={t(locale, "清理数据源", "Target Source")}
+            value={clearProvider}
+            options={providerCleanupOptions}
+            onValueChange={setClearProvider}
+          />
+
+          <SettingsSwitch
+            label={t(locale, "防止下次扫描重新导入旧日志", "Prevent Re-importing Cleared CLI Logs")}
+            hint={t(
+              locale,
+              "记录清理时间基线，后续扫描将跳过该时间点之前的旧日志；不会修改或删除你的原始 CLI 日志文件",
+              "Records a cutoff watermark so future scans skip older CLI logs; original CLI log files are never modified",
+            )}
+            value={preventReimport}
+            onValueChange={setPreventReimport}
+          />
+
+          <SettingsRow
+            label={t(locale, "清理历史统计数据", "Clear Historical Stats")}
+            hint={t(
+              locale,
+              "仅删除 Usage Lens 本地统计数据库中的匹配记录并回收空间",
+              "Removes matching records from Usage Lens local SQLite archive and compacts disk space",
+            )}
+          >
+            <Pressable
+              accessibilityRole="button"
+              disabled={clearHistoryMut.isPending}
+              onPress={openClearConfirm}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 6,
+                backgroundColor: withAlpha(theme.colors.statusDanger, 0.14),
+                borderWidth: 1,
+                borderColor: withAlpha(theme.colors.statusDanger, 0.55),
+                opacity: clearHistoryMut.isPending ? 0.55 : pressed ? 0.8 : 1,
+              })}
+            >
+              <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+              <Text style={{ color: theme.colors.statusDanger, fontSize: fs.xs, fontWeight: "600" }}>
+                {clearHistoryMut.isPending
+                  ? t(locale, "清理中…", "Clearing…")
+                  : t(locale, "清理数据…", "Clear Data…")}
+              </Text>
+            </Pressable>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      <Modal
+        title={t(locale, "确认清理历史统计数据", "Confirm History Cleanup")}
+        icon={<Icon name="Trash2" size={16} color={theme.colors.statusDanger} />}
+        open={confirmClearOpen}
+        onOpenChange={(open) => {
+          if (!clearHistoryMut.isPending) setConfirmClearOpen(open);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <View
+              style={{
+                backgroundColor: theme.colors.surface2,
+                borderRadius: 8,
+                padding: 12,
+                gap: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "600" }}>
+                {t(locale, "清理范围：", "Scope: ")}
+                {clearScopeLabel}
+              </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: fs.sm }}>
+                {t(locale, "数据源：", "Source: ")}
+                {clearProvider === "all"
+                  ? t(locale, "全部数据源", "All sources")
+                  : (PROVIDER_LABELS[clearProvider] ?? clearProvider)}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.xs }}>
+                {preventReimport
+                  ? t(
+                      locale,
+                      "防重新导入：已开启（后续扫描将忽略该时间点之前的本地旧日志，可随时在设置中解除）",
+                      "Prevent re-import: ON (older local logs will be skipped on future scans; reversible in Settings)",
+                    )
+                  : t(
+                      locale,
+                      "防重新导入：已关闭（后续执行全量重扫时可能从本地 CLI 日志重新导入）",
+                      "Prevent re-import: OFF (a future full rescan may re-import records from local CLI logs)",
+                    )}
+              </Text>
+            </View>
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs.xs, lineHeight: 18 }}>
+              {t(
+                locale,
+                "此操作将从 Usage Lens 本地数据库 (usage-lens.db) 中永久删除匹配的历史调用与实时遥测记录，且无法撤销。你的原始本地 CLI 日志文件不会被修改或删除。",
+                "This permanently deletes matching historical call records and live telemetry from Usage Lens's local database (usage-lens.db) and cannot be undone. Your original local CLI log files are never touched.",
+              )}
+            </Text>
+
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={clearHistoryMut.isPending}
+                onPress={() => setConfirmClearOpen(false)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 7,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  opacity: clearHistoryMut.isPending ? 0.55 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: fs.sm, fontWeight: "600" }}>
+                  {t(locale, "取消", "Cancel")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={clearHistoryMut.isPending}
+                onPress={executeClearHistory}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 7,
+                  backgroundColor: withAlpha(theme.colors.statusDanger, 0.16),
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusDanger,
+                  opacity: clearHistoryMut.isPending ? 0.55 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text style={{ color: theme.colors.statusDanger, fontSize: fs.sm, fontWeight: "700" }}>
+                  {clearHistoryMut.isPending
+                    ? t(locale, "清理中…", "Clearing…")
+                    : t(locale, "确认清理", "Confirm Clear")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
     </ScrollView>
   );
 }

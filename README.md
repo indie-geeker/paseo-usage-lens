@@ -38,7 +38,7 @@ paseo plugin add git:indie-geeker/paseo-usage-lens
 Or pin to a specific release tag:
 
 ```bash
-paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.2
+paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.3
 ```
 
 > **Requirements**: Paseo `>=0.22.1` and Node.js `>=22.5` on the daemon host (for built-in `node:sqlite`). No runtime npm dependencies or build step required.
@@ -49,7 +49,7 @@ paseo plugin add git:indie-geeker/paseo-usage-lens --ref v0.2.2
 - **Slash command**: Run `/usage-lens [overview|quotas|models|speed|cache|tasks|rhythm|panel|quota-panel]` in any workspace composer.
 - **Explorer panels**: Open **Usage Quotas**, **Task Usage**, or **Agent Telemetry** from the Command Center or Explorer tab bar.
 - **Sidebar quick popover & pinned quotas**: Click the trailing stats/chevron on **Usage Lens** to inspect today's pulse or pin specific model quota windows to the sidebar.
-- **Settings**: Configure language (`Auto` / `English` / `简体中文`), default range/metric, quota display and pinned sidebar layout, custom model pricing overrides/aliases, monthly budget alerts, archive retention, enabled CLI scanners, and optional ambient surfaces (Composer Pill & Workspace Row Badges) under **Settings → Plugins → Usage Lens**.
+- **Settings**: Configure language (`Auto` / `English` / `简体中文`), default range/metric, quota display and pinned sidebar layout, custom model pricing overrides/aliases, monthly budget alerts, archive retention, manual historical stats cleanup (by age, cutoff date, or provider, with re-import protection and SQLite compaction), enabled CLI scanners, and optional ambient surfaces (Composer Pill & Workspace Row Badges) under **Settings → Plugins → Usage Lens**.
 
 ## Supported Local CLI Scanners
 

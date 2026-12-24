@@ -4,17 +4,21 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   StudioSettingsSchema,
+  clearHistoryRpc,
   exportReportRpc,
   getAgentTelemetryRpc,
   getDashboardReportRpc,
   getQuotaSnapshotRpc,
   getSidebarSummaryRpc,
+  getStorageStatsRpc,
   getWorkspaceBadgesRpc,
   getWorkspaceTelemetryRpc,
   lensSettings,
   livePulseSubscription,
   refreshProviderQuotaRpc,
+  resetHistoryCutoffRpc,
   triggerRefreshRpc,
+  type ClearHistoryInput,
   type DashboardQuery,
   type DashboardReport,
   type DatePreset,
@@ -25,6 +29,7 @@ import {
   type QuotaProviderCard,
   type QuotaSnapshot,
   type SidebarPinnedQuotaLayout,
+  type StorageStats,
   type StudioSettings,
 } from "../shared/contracts";
 import { t, type Locale } from "../shared/format";
@@ -251,6 +256,7 @@ export function useLivePulse(onPulse?: (event: LivePulseEvent) => void) {
           void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "report"] });
           void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "sidebar"] });
           void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "badges"] });
+          void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "storage-stats"] });
           if (event.workspaceId) {
             void queryClient.invalidateQueries({
               queryKey: [ROOT_KEY, "workspace", event.workspaceId],
@@ -409,6 +415,51 @@ export function useRefreshMutation() {
         refreshRates: Boolean(opts.refreshRates),
       }),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "report"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "sidebar"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "workspace"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "agent"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "badges"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "storage-stats"] });
+    },
+  });
+}
+
+export function useStorageStats(enabled = true) {
+  const invoke = useRpc(getStorageStatsRpc);
+  return useQuery({
+    queryKey: [ROOT_KEY, "storage-stats"],
+    queryFn: () => invoke({}),
+    enabled,
+    placeholderData: keepPreviousData,
+    staleTime: 10_000,
+  });
+}
+
+export function useClearHistoryMutation() {
+  const invoke = useRpc(clearHistoryRpc);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ClearHistoryInput) => invoke(input),
+    onSuccess: (res) => {
+      queryClient.setQueryData<StorageStats>([ROOT_KEY, "storage-stats"], res.storage);
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "report"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "sidebar"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "workspace"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "agent"] });
+      void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "badges"] });
+    },
+  });
+}
+
+export function useResetHistoryCutoffMutation() {
+  const invoke = useRpc(resetHistoryCutoffRpc);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (opts: { provider?: string; rescan?: boolean }) =>
+      invoke({ provider: opts.provider, rescan: opts.rescan ?? true }),
+    onSuccess: (res) => {
+      queryClient.setQueryData<StorageStats>([ROOT_KEY, "storage-stats"], res.storage);
       void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "report"] });
       void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "sidebar"] });
       void queryClient.invalidateQueries({ queryKey: [ROOT_KEY, "workspace"] });
